@@ -1,3 +1,5 @@
+You are helping me write Databricks SQL in the REACH workspace (schema `deid.derived`) for a nephrology study on restarting RAAS inhibitors (RASi) after AKI in CKD patients. In this step, find **which AKI admissions had active outpatient RASi use right before admission**. Stop after that.
+
 ## 0. My AKI cohort (from my earlier AKI notebook)
 
 Here is the link to my AKI notebook:
@@ -18,3 +20,246 @@ Rules for this cohort:
 - Carry forward the existing columns: patient ID, encounter ID, admit/discharge times, baseline and peak creatinine, AKI criterion, KDIGO stage, and CKD G-category / CKD pathway / UACR indicator if they exist. If a column is not in the AKI table, write NOT AVAILABLE. Do not calculate it.
 
 **Allowed sources:** only (1) the AKI notebook at the link above and the table it saves, (2) the RASi reference list in section 2, and (3) raw `deid.derived` tables. Do not use, reference, or copy code from any other notebook, saved query, or derived table. If you think you need one, stop and ask me first.
+
+## 1. Start with a data map, then write the SQL
+
+Use `SHOW TABLES IN deid.derived` and `DESCRIBE` to find the real tables and columns. Do not guess names, and do not ask me for names you can find yourself. Start your answer with a short map of:
+1. AKI cohort source (section 0)
+2. RASi reference list table and its validation results (section 2)
+3. Outpatient medication order / prescription table (start, end, discontinue date, status, order class such as outpatient, historical, or inpatient)
+4. Pharmacy fill / dispensing table (fill date, days supply, quantity), or say there is none
+5. Admission medication reconciliation / prior-to-admission (home) medication table
+6. Notes table with note text (outpatient notes, H&P, med rec notes), or say only note metadata exists
+7. How medication IDs in these tables link to the reference list
+8. A one-line summary of each rule you will apply: 90-day window, documentation vs effective time, coverage rules, conflict order, YES/NO/UNCERTAIN rules
+
+## 2. RASi reference list
+
+- Use `acei_arb_10062026.xlsx` (Sheet1) or its imported REACH table. Find the imported table. If it has not been imported, tell me. Do not rebuild it from memory.
+- Check the list:
+  - It has 1,039 rows, 1,039 unique `medication_id` values, 557 ACEi, and 482 ARB.
+  - Its columns are `medication_class`, `medication_id`, `medication_name`, `simple_generic`, and `generic_name`.
+  - Report any difference.
+- Do not assume `medication_id` is RxNorm. Check that it is the same ID type used in the medication tables.
+- **The list is the authority.** Use the ingredients below only to check and label it. Never add a medication that is not in the list.
+
+ACEi ingredients: benazepril, captopril, enalapril, fosinopril, lisinopril, moexipril, perindopril, quinapril, ramipril, trandolapril.
+ARB ingredients: azilsartan, candesartan, eprosartan, irbesartan, losartan, olmesartan, telmisartan, valsartan.
+
+- **Combination products:** include any product in the list that contains one of these ingredients, for example lisinopril/HCTZ, benazepril/amlodipine, trandolapril/verapamil, losartan/HCTZ, valsartan/amlodipine/HCTZ, olmesartan/amlodipine, or azilsartan/chlorthalidone. Record all of its ingredients.
+- **Sacubitril/valsartan (Entresto):** `normalized_class = 'ARNI'`. The RASi ingredient is valsartan and the other ingredient is sacubitril. Keep the original class in its own column.
+- **Aliskiren/valsartan (Valturna):** `normalized_class = 'ARB_PLUS_DIRECT_RENIN_INHIBITOR'`. Keep both ingredients. Aliskiren alone is NOT included.
+- **Enalaprilat (IV):** never counts as outpatient use, unless home use is explicitly documented.
+
+## 3. Medication matching
+
+Match in this order:
+1. Exact `medication_id` match, if the ID types are the same
+2. A verified local crosswalk
+3. A verified medication dictionary / RxNorm mapping that links back to the list
+4. Medication-name matching to find candidates, followed by checking each candidate against the list
+
+Do not classify a medication only by patterns like `'%pril%'` or `'%sartan%'`. You may use them to find candidates, then you must verify each one.
+
+For every match, keep: source medication ID, reference medication ID, medication name, RASi ingredient, original class, normalized class, combination ingredients, and match method. List unmatched or ambiguous medications separately.
+
+## 4. Pre-admission exposure window
+
+- `rasi_window_start = admit_dt - INTERVAL 90 DAYS` and `rasi_window_end = admit_dt`.
+- Evidence created before admission counts only if `evidence_time >= rasi_window_start AND evidence_time < admit_dt`.
+- **The goal is active use right before admission.** A RASi that appears somewhere in the 90 days is not enough by itself. There must be evidence that use continued up to admission.
+- Records older than 90 days may only show continuity. Examples:
+  - A prescription written 120 days before admission with a 180-day active period that runs through admission can support exposure.
+  - A fill before the window whose days supply runs through admission can support exposure.
+  - A RASi seen 6 months earlier with nothing after it does NOT establish exposure.
+- Older records alone never establish exposure.
+
+## 5. Admission medication reconciliation: timing
+
+Keep two times separate:
+- `documentation_timestamp`: when the record was entered
+- `medication_effective_time`: when the medication was actually being taken
+
+A med rec, H&P, or other admission note entered **after** `admit_dt` still confirms pre-admission use if it explicitly says the RASi was:
+- a home medication or prior-to-admission medication
+- being taken before presentation
+- a current outpatient medication
+- a home medication that was held or stopped at presentation
+
+Do not reject a record only because `documentation_timestamp >= admit_dt`.
+
+Example: a med rec entered 3 hours after admission saying "home losartan 100 mg daily, held on admission" counts.
+
+A post-admission record does NOT count if it only describes:
+- an inpatient start
+- an inpatient MAR administration
+- a recommendation to start
+- a discharge prescription
+- a medication with no home or pre-admission context
+
+Create these columns: `retrospective_pre_admission_confirmation`, `documentation_timestamp`, `medication_effective_time`, `home_medication_status`, `hold_or_stop_at_admission_status`.
+
+## 6. What counts and what does not
+
+**Counts as evidence of active pre-admission use:**
+- home / prior-to-admission med rec
+- patient-reported home use
+- an active outpatient prescription that covers admission
+- a pharmacy fill whose days supply covers admission
+- a recent outpatient medication list showing current use
+- a recent outpatient note stating current use
+- an admission H&P naming it as a home medication
+- documentation that a home RASi was held at presentation
+
+A home RASi held for AKI, hyperkalemia, hypotension, surgery, or another acute problem **still counts** if use before presentation is established.
+
+**Does NOT count by itself:**
+- an old prescription, or a remote medication list
+- a prescription or pharmacy supply that ended before admission
+- inpatient MAR, ED, or observation-unit administration
+- a medication started in the hospital or first prescribed at discharge
+- statements such as "previously on", "no longer taking", "stopped", or "discontinued"
+
+Keep these apart:
+- `PRE_ADMISSION_ACTIVE -> HELD_AT_PRESENTATION` counts.
+- `STOPPED_BEFORE_PRESENTATION` does not count.
+
+## 7. Prescription and pharmacy rules
+
+**Prescriptions:**
+- Use the start date, end date, discontinue date, status, refills/renewals, and replacement orders.
+- An order covers admission only if it started before `admit_dt` and was not ended or discontinued before `admit_dt`.
+- A missing end date does NOT mean indefinite use. On its own, it cannot make an admission YES.
+- A replacement order or dose change is not stopping treatment. Treat a new order for the same RASi ingredient that starts on the same day or the next day after the prior order ended as continuous use.
+
+**Pharmacy fills:**
+- `coverage_end_date = fill_date + days_supply - 1`.
+- The fill covers admission if `coverage_end_date >= DATE(admit_dt) - 1`.
+- No grace periods, no stockpiling, and no assumed refills.
+- If days supply is missing, coverage is unknown. Do not set it to 0 and do not impute it.
+- A fill shows the medication was available. It does not prove the patient took it.
+
+## 8. Note evidence (rule-based text screening)
+
+If note text is available:
+- Search outpatient notes, med rec notes, and admission H&Ps for RASi generic and brand names from the reference list.
+- Call this **rule-based text screening**, not NLP.
+- Classify the text around each match:
+  - Supports use: "currently taking losartan", "home lisinopril", "on Entresto at home", "continues valsartan", "home losartan held due to AKI"
+  - Against use: "previously on lisinopril", "losartan discontinued last month", "stopped valsartan before admission", "consider starting an ARB", "started valsartan during hospitalization"
+- Keep the matched text snippet (about ±100 characters) as evidence.
+
+If only note metadata exists, mark note evidence NOT MEASURED.
+
+## 9. Conflicts
+
+When sources disagree, use this order (1 is strongest):
+1. explicit home / prior-to-admission med rec
+2. explicit recent clinician documentation of use or non-use
+3. structured home medication data with reliable dates
+4. a pharmacy fill whose days supply covers admission
+5. an active outpatient prescription that covers admission
+6. a recent active outpatient medication list
+7. older records, for continuity only
+
+Also:
+- Newer explicit evidence beats older evidence.
+- Copied-forward medication lists do not count as independent confirmation.
+- If credible sources still conflict, the result is UNCERTAIN.
+
+## 10. Classification
+
+**Medication level:** set `medication_pre_aki_status` to ACTIVE, NOT_ACTIVE, or UNCERTAIN.
+
+**Admission level:** set `pre_aki_outpatient_rasi` to YES, NO, or UNCERTAIN:
+- **YES:** at least one verified RASi is ACTIVE.
+- **NO:** no RASi is ACTIVE or UNCERTAIN, AND medication ascertainment is adequate.
+- **UNCERTAIN:** anything else. This covers an incomplete medication history, historical-only evidence, unclear dates, conflicting sources, unclear medication identity, or inadequate ascertainment.
+
+**Adequate ascertainment:** `ascertainment_adequate = 1` if the admission has a home medication reconciliation (at least one prior-to-admission medication recorded for that encounter) OR the patient had outpatient medication order or medication list activity in the 90 days before admission. Having no RASi record alone is never enough for NO.
+
+**Confidence:** set `rasi_exposure_confidence` to HIGH, MODERATE, or LOW:
+- **HIGH:** direct home-medication / med rec evidence, or several sources that agree
+- **MODERATE:** strong structured evidence of use through admission, without direct home-medication confirmation
+- **LOW:** limited, indirect, old, or partly conflicting evidence
+
+Confidence never changes the YES/NO/UNCERTAIN result.
+
+## 11. Outputs
+
+Save these tables under `<my_schema>`.
+
+**A. `rasi_admission_audit`:** exactly one row per starting AKI admission. If an admission has several medications, use arrays (`collect_list` / `collect_set`); never add rows. Columns:
+- patient ID, encounter ID, admit_dt, and the existing CKD/AKI columns
+- window start and end
+- `pre_aki_outpatient_rasi`, `rasi_exposure_confidence`
+- RASi ingredient, class, product, medication IDs, combination ingredients
+- dose, frequency, and route when available
+- prescription start/stop, fill date, days supply, `coverage_through_admission`
+- home-medication confirmation, `retrospective_pre_admission_confirmation`, `documentation_timestamp`, `medication_effective_time`
+- hold-at-admission flag, stopped-before-admission flag
+- note evidence, evidence sources, match method
+- conflict flag, `ascertainment_adequate`, `classification_reason`
+
+**B. `rasi_evidence`:** one row per AKI admission × medication × evidence record.
+
+**C. `rasi_exposed_admissions`:** only the admissions where the result is YES.
+
+**D. `rasi_exposed_patients`:** one row per patient with at least one YES admission. Include the number of AKI admissions, the number of exposed admissions, the first and last exposed admission, and the exposed encounter IDs.
+
+**E. `rasi_uncertain_review`:** the UNCERTAIN admissions with their reason and evidence, so I can review them by hand.
+
+**F. `rasi_unmatched_meds`:** unmatched or ambiguous medication IDs and names.
+
+## 12. Counts and checks
+
+**Report these counts:**
+- starting AKI admissions and distinct patients
+- YES, NO, and UNCERTAIN admissions
+- distinct exposed patients
+- ACEi, ARB, ARNI, and combination-product exposures
+- exposures supported by med rec, by pharmacy, and by notes
+- cases confirmed retrospectively by admission med rec
+- conflicting cases
+- admissions with inadequate ascertainment
+- unmatched medication IDs
+
+**Run these checks and show PASS or FAIL for each:**
+- YES + NO + UNCERTAIN = starting admissions
+- the audit table has exactly one row per starting admission, with no duplicates
+- every YES has a verified RASi match AND evidence of active use right before admission
+- no YES is based only on inpatient, ED, or observation administration
+- no NO is based only on missing medication records
+
+## 13. How to write the SQL (explanations inside the code)
+
+- Use readable Databricks SQL with named CTEs, in this order:
+  `aki_population`, `rasi_reference`, `rasi_medication_mapping`, `outpatient_medications`, `home_med_reconciliation`, `pharmacy_evidence`, `note_evidence`, `all_rasi_evidence`, `temporal_exposure_assessment`, `medication_level_classification`, `admission_level_classification`, `rasi_admission_audit`, `rasi_exposed_admissions`, `rasi_exposed_patients`, `validation_counts`.
+- **Above every CTE**, put a comment block in this format:
+
+```sql
+-- ============================================================
+-- STEP 6: pharmacy_evidence
+-- WHAT:   Finds RASi pharmacy fills for each AKI admission.
+-- WHY:    A fill whose supply lasts until admission shows the patient had the drug at home.
+-- INPUT:  aki_population, rasi_medication_mapping, <pharmacy table>
+-- RULES:  coverage_end = fill_date + days_supply - 1; must reach the day before admission;
+--         no grace period; missing days_supply = coverage unknown.
+-- OUTPUT: one row per admission x RASi fill.
+-- ============================================================
+```
+
+- **Also add short inline comments (`-- ...`)** on every join, filter, date/time calculation, and CASE branch, saying what it does and why, in plain clinical language.
+- Write the comments for a clinician reader, not a data engineer.
+- Keep source tables read-only. All patient-level results stay in REACH.
+
+## 14. Execution log
+
+- Return an execution log listing each step, whether it ran, and its row count.
+- Mark SQL that was not run as **NOT EXECUTED**.
+- Mark counts you could not get as **NOT MEASURED**.
+- Never make up counts, tables, columns, or mappings.
+
+## 15. Stop here
+
+Stop after identifying pre-admission outpatient RASi use. Do NOT analyze in-hospital RASi continuation, restart timing, discharge prescribing, ICU, length of stay, mortality, or other outcomes. End by showing me the UNCERTAIN cases to review.
