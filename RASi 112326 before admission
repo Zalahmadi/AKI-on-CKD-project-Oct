@@ -1,0 +1,20 @@
+## 0. My AKI cohort (from my earlier AKI notebook)
+
+Here is the link to my AKI notebook:
+
+>>> PASTE AKI NOTEBOOK LINK HERE <<<
+
+How to use it:
+- Open that notebook and find the final AKI output table it creates. It should have one row per inpatient admission, with `cohort_id`, `pat_enc_csn_id`, `admit_dt`, `discharge_dt`, `baseline_cr`, `peak_cr`, `aki_abs`, `aki_rel`, `aki_flag`, and `kdigo_stage`.
+- Start your answer by telling me the full table name you found (catalog.schema.table), and run `DESCRIBE` on it to show its columns.
+- Read from that saved table. Do not re-run or copy the notebook's code.
+- If you cannot open the link, or the notebook does not save an output table, stop and tell me. Do not rebuild the AKI cohort yourself.
+
+Rules for this cohort:
+- Use it as it is. Do not rebuild or change the CKD or AKI definitions. Do not recalculate creatinine, add ICD criteria, or add new exclusions.
+- **Starting population (the denominator):** admissions with `aki_flag = 1` AND `admit_dt >= TIMESTAMP '2021-10-01 00:00:00'` AND `admit_dt < TIMESTAMP '2026-10-01 00:00:00'`.
+- Every one of these admissions must appear in the final output, including admissions with no medication data.
+- Evaluate each AKI admission on its own. A patient can have more than one.
+- Carry forward the existing columns: patient ID, encounter ID, admit/discharge times, baseline and peak creatinine, AKI criterion, KDIGO stage, and CKD G-category / CKD pathway / UACR indicator if they exist. If a column is not in the AKI table, write NOT AVAILABLE. Do not calculate it.
+
+**Allowed sources:** only (1) the AKI notebook at the link above and the table it saves, (2) the RASi reference list in section 2, and (3) raw `deid.derived` tables. Do not use, reference, or copy code from any other notebook, saved query, or derived table. If you think you need one, stop and ask me first.
