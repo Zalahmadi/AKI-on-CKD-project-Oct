@@ -1,0 +1,27 @@
+Write Databricks SQL in REACH (schema `deid.derived`). Goal: for each AKI admission, flag whether the patient had an active outpatient ACEi/ARB (RASi) order right before admission. Use only the outpatient medication orders table. Stop after that.
+
+**Inputs**
+1. AKI table: saved by my AKI notebook >>> PASTE LINK HERE <<<. Tell me its full name and run `DESCRIBE` on it. Use the table as is and don't rebuild it. If you can't find it, stop and tell me.
+2. RASi list: the imported REACH table for `acei_arb_10062026.xlsx`. It should have 1,039 rows (557 ACEi, 482 ARB). This list is the only definition of RASi. Match on `medication_id`, not on name patterns.
+3. Medication orders table: find it with `SHOW TABLES IN deid.derived` and `DESCRIBE`. Keep outpatient orders only. Confirm that its `medication_id` is the same ID type as the list's. Don't guess column names.
+
+**Admissions:** `aki_flag = 1` and `admit_dt` from 2021-10-01 up to (not including) 2026-10-01. Every one must appear in the output, even if it has no orders.
+
+**Rule:** An outpatient RASi order counts if it:
+- started before admission,
+- was not ended or discontinued before admission, and
+- started in the 90 days before admission, or has an end date on or after admission.
+
+`pre_aki_outpt_rasi` = 1 if any order counts, otherwise 0.
+
+**SQL:** three steps, each its own statement:
+1. `rasi_orders`: the qualifying RASi orders for each admission. Join orders to the RASi list, then to the AKI admissions by patient.
+2. `rasi_admission_flag`: LEFT JOIN the AKI admissions to step 1. One row per admission, with the flag and a list of RASi drug names.
+3. Counts and checks.
+
+Put a one-line comment above each step. Put a short inline `--` comment on each join, filter, and date condition, in plain clinical language. Save tables under `<my_schema>`.
+
+**Report**
+- Counts: total admissions, total patients, and admissions with flag 1 vs 0.
+- PASS/FAIL: flag 1 + flag 0 = total admissions, and exactly one row per admission.
+- Mark anything not run as NOT EXECUTED. Never make up tables, columns, or counts.
